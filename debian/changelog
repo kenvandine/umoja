@@ -1,3 +1,17 @@
+umoja-desktop (2026.49.1) stonking; urgency=medium
+
+  * A background agent (Hermes in an LXD sandbox) can take on tasks from
+    Ask Umoja or Telegram, with consent cards, shared folders, an Agents
+    tile in Quick Settings and Markdown answers. OpenCode uses the
+    assistant's models, and Pi is a new coding agent. Harder requests can
+    go to the cloud model while simple ones stay local. Games get pointer
+    constraints and relative pointer, GPU-bound mailbox games keep
+    updating, and the compositor asks for high-priority GPU contexts. X11
+    windows no longer get 'not responding' pings. Needs Mir
+    2.28.0-4umoja31.
+
+ -- Umoja Maintainers <dev@umoja.internal>  Mon, 30 Nov 2026 14:59:09 +0000
+
 umoja-desktop (2026.47.4) stonking; urgency=medium
 
   * GNOME Settings now sees Bluetooth and the other gnome-settings-daemon
