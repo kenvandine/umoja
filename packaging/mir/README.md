@@ -223,3 +223,8 @@ patches and the changelog entry, and leaves `mir-<ver>/` ready for
 and uploads the source package to the PPA.
 
 When the archive moves to a new Mir, bump `UPSTREAM` (and refresh the patch).
+- `patches/3031_wl-output-enter-after-done.patch`: `wl_surface.enter` for a
+  wl_output the client had just bound was sent before the output's
+  geometry/modes/done (the window role listens before the new instance
+  exists), which Qt reports as "Ignoring unexpected wl_surface.enter". Enters
+  and leaves wait until the instance is ready (next idle point of the loop).

@@ -42,4 +42,5 @@ dch --append "Keep one Num Lock for the whole seat when the server asks for it (
 dch --append "Don't leave the screen dimmed for good when the idle timeouts change while it is idle (a late idle() reached a dimmer already dropped)."
 dch --append "Explicit sync: keep commits waiting for their fences in order instead of dropping a frame that is not ready yet, so games presenting with Vulkan MAILBOX while GPU bound keep updating."
 dch --append "Ask for high-priority EGL contexts for compositing where the driver allows it, so a game keeping the GPU busy does not hold up the desktop."
+dch --append "Send wl_surface.enter for a newly bound wl_output only after its geometry, modes and done, so Qt apps stop logging unexpected wl_surface.enter."
 echo "$PWD"

@@ -1,0 +1,219 @@
+Description: Send wl_surface.enter only after the client has the whole wl_output
+ When a client bound a wl_output after one of its windows already wanted to
+ enter it (a monitor plugged in or woken from blanking while a Qt app was
+ open), the window role's config listener, registered before the new
+ OutputInstance existed, ran first and sent wl_surface.enter before the
+ output's geometry, modes and done, and before the client could create the
+ matching xdg_output. Qt then logs "Ignoring unexpected wl_surface.enter
+ received for output ... This is most likely a bug in the compositor." and
+ drops the enter. Instances now become ready at the next idle point of the
+ event loop (after the requests sent along with the bind are handled); enters
+ and leaves for them are held back until then.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-02
+---
+diff --git a/src/server/frontend_wayland/output_manager.cpp b/src/server/frontend_wayland/output_manager.cpp
+index ca32afa..af49d5c 100644
+--- a/src/server/frontend_wayland/output_manager.cpp
++++ b/src/server/frontend_wayland/output_manager.cpp
+@@ -21,6 +21,8 @@
+ #include <mir/log.h>
+ 
+ #include <algorithm>
++#include <memory>
++#include <wayland-server-core.h>
+ 
+ namespace mf = mir::frontend;
+ namespace mg = mir::graphics;
+@@ -123,6 +125,7 @@ void mf::OutputInstance::send_done()
+ 
+ mf::OutputGlobal::OutputGlobal(wl_display* display, mg::DisplayConfigurationOutput const& initial_configuration)
+     : Global{display, Version<4>{}},
++      display{display},
+       output_config{initial_configuration}
+ {
+ }
+@@ -210,6 +213,44 @@ void mf::OutputGlobal::bind(wl_resource* resource)
+         if (listener) listener.value().output_config_changed(output_config);
+     }
+     instance->send_done();
++
++    // Don't send wl_surface.enter for this output yet: the window roles listen before the instance existed, so
++    // their enter would arrive before the wl_output's geometry and done (and before the client's xdg_output),
++    // and Qt ignores it ("Ignoring unexpected wl_surface.enter"). Wait until the client has handled the
++    // announcement, i.e. the next idle point of the event loop, after the requests it sent along with the bind.
++    struct Pending
++    {
++        wayland::Weak<OutputGlobal> global;
++        OutputInstance* instance;
++    };
++    auto* const pending = new Pending{mw::make_weak(this), instance};
++    wl_event_loop_add_idle(
++        wl_display_get_event_loop(display),
++        [](void* data)
++        {
++            std::unique_ptr<Pending> const p{static_cast<Pending*>(data)};
++            if (p->global)
++            {
++                p->global.value().instance_ready(p->instance);
++            }
++        },
++        pending);
++}
++
++void mf::OutputGlobal::instance_ready(OutputInstance* instance)
++{
++    // The instance may have been destroyed since it was bound
++    auto const known = std::ranges::any_of(
++        instances,
++        [&](auto const& client) { return std::ranges::find(client.second, instance) != client.second.end(); });
++    if (!known)
++        return;
++
++    instance->set_ready();
++    for (auto const& listener : listeners)
++    {
++        if (listener) listener.value().output_instance_ready(instance);
++    }
+ }
+ 
+ void mf::OutputGlobal::instance_destroyed(OutputInstance* instance)
+diff --git a/src/server/frontend_wayland/output_manager.h b/src/server/frontend_wayland/output_manager.h
+index b65d864..95f7027 100644
+--- a/src/server/frontend_wayland/output_manager.h
++++ b/src/server/frontend_wayland/output_manager.h
+@@ -38,6 +38,7 @@ namespace frontend
+ {
+ class DisplayChanger;
+ class OutputGlobal;
++class OutputInstance;
+ 
+ class OutputConfigListener : public virtual wayland::LifetimeTracker
+ {
+@@ -45,6 +46,10 @@ public:
+     // Returns true if the wl_output needs to send a done event
+     virtual auto output_config_changed(graphics::DisplayConfigurationOutput const& config) -> bool = 0;
+ 
++    // A client's wl_output has been fully announced (geometry, modes, done) and the client has had a chance
++    // to bind the objects that go with it (xdg_output), so wl_surface.enter is safe to send for it.
++    virtual void output_instance_ready(OutputInstance* /*instance*/) {}
++
+     OutputConfigListener() = default;
+     virtual ~OutputConfigListener() = default;
+     OutputConfigListener(OutputConfigListener const&) = delete;
+@@ -61,8 +66,12 @@ public:
+ 
+     auto output_config_changed(graphics::DisplayConfigurationOutput const& config) -> bool override;
+     void send_done();
++    auto is_ready() const -> bool { return ready; }
++    void set_ready() { ready = true; }
+ 
+     wayland::Weak<OutputGlobal> const global;
++private:
++    bool ready{false};
+ };
+ 
+ class OutputGlobal: public wayland::LifetimeTracker, wayland::Output::Global
+@@ -85,7 +94,9 @@ private:
+ 
+     void bind(wl_resource* resource) override;
+     void instance_destroyed(OutputInstance* instance);
++    void instance_ready(OutputInstance* instance);
+ 
++    wl_display* const display;
+     graphics::DisplayConfigurationOutput output_config;
+     std::vector<wayland::Weak<OutputConfigListener>> listeners;
+     std::unordered_map<wayland::Client*, std::vector<OutputInstance*>> instances;
+diff --git a/src/server/frontend_wayland/window_wl_surface_role.cpp b/src/server/frontend_wayland/window_wl_surface_role.cpp
+index 1ded14e..c5b33a0 100644
+--- a/src/server/frontend_wayland/window_wl_surface_role.cpp
++++ b/src/server/frontend_wayland/window_wl_surface_role.cpp
+@@ -462,16 +462,25 @@ auto mf::WindowWlSurfaceRole::output_config_changed(graphics::DisplayConfigurati
+         {
+             if (auto* global{output_manager->output_for(config.id).value_or(nullptr)})
+             {
++                bool sent{false};
+                 global->for_each_output_bound_by(
+                     client,
+                     [&](OutputInstance* instance)
+                     {
+-                        if (auto const fractional_scale = surface.value().get_fractional_scale())
+-                            fractional_scale.value().output_entered(config);
++                        // Instances still being announced get theirs from output_instance_ready()
++                        if (!instance->is_ready())
++                            return;
++                        if (!sent)
++                        {
++                            if (auto const fractional_scale = surface.value().get_fractional_scale())
++                                fractional_scale.value().output_entered(config);
++                            output_scales[config.id] = std::ceil(config.scale);
++                            sent = true;
++                        }
+                         surface.value().send_enter_event(instance->resource);
+-                        pending_enter_events.erase(id_it);
+-                        output_scales[config.id] = std::ceil(config.scale);
+                     });
++                if (sent)
++                    pending_enter_events.erase(id_it);
+             }
+         }
+ 
+@@ -494,6 +503,26 @@ auto mf::WindowWlSurfaceRole::output_config_changed(graphics::DisplayConfigurati
+     return true;
+ }
+ 
++void mf::WindowWlSurfaceRole::output_instance_ready(OutputInstance* instance)
++{
++    if (!surface || instance->client != client || !instance->global)
++        return;
++
++    auto const& config{instance->global.value().current_config()};
++    if (auto const id_it{std::ranges::find(pending_enter_events, config.id)}; id_it != pending_enter_events.end())
++    {
++        auto const prev_scale = max_output_scale();
++        if (auto const fractional_scale = surface.value().get_fractional_scale())
++            fractional_scale.value().output_entered(config);
++        output_scales[config.id] = std::ceil(config.scale);
++        surface.value().send_enter_event(instance->resource);
++        pending_enter_events.erase(id_it);
++
++        if (prev_scale != max_output_scale())
++            surface.value().send_preferred_buffer_scale_event_if_supported(max_output_scale());
++    }
++}
++
+ mir::shell::SurfaceSpecification& mf::WindowWlSurfaceRole::spec()
+ {
+     if (!pending_changes)
+@@ -570,6 +599,8 @@ void mf::WindowWlSurfaceRole::handle_enter_output(graphics::DisplayConfiguration
+                     client,
+                     [&](OutputInstance* instance)
+                     {
++                        if (!instance->is_ready())
++                            return; // gets its enter from output_instance_ready()
+                         surface.value().send_enter_event(instance->resource);
+                         event_sent = true;
+                     });
+@@ -605,7 +636,8 @@ void mf::WindowWlSurfaceRole::handle_leave_output(graphics::DisplayConfiguration
+                     client,
+                     [&](OutputInstance* instance)
+                     {
+-                        surface.value().send_leave_event(instance->resource);
++                        if (instance->is_ready())
++                            surface.value().send_leave_event(instance->resource);
+                     });
+             }
+         }
+diff --git a/src/server/frontend_wayland/window_wl_surface_role.h b/src/server/frontend_wayland/window_wl_surface_role.h
+index 2f93834..2bad99d 100644
+--- a/src/server/frontend_wayland/window_wl_surface_role.h
++++ b/src/server/frontend_wayland/window_wl_surface_role.h
+@@ -138,6 +138,7 @@ protected:
+ 
+     void output_global_created(OutputGlobal* global) override;
+     auto output_config_changed(graphics::DisplayConfigurationOutput const& config) -> bool override;
++    void output_instance_ready(OutputInstance* instance) override;
+ 
+ private:
+     wayland::Weak<WlSurface> const surface;
