@@ -228,7 +228,7 @@ When the archive moves to a new Mir, bump `UPSTREAM` (and refresh the patch).
   geometry/modes/done (the window role listens before the new instance
   exists), which Qt reports as "Ignoring unexpected wl_surface.enter". Enters
   and leaves wait until the instance is ready (next idle point of the loop).
-- `patches/3032_wake-unique-crtcs.patch` (umoja33): waking the screens with
+- `patches/3032_wake-unique-crtcs.patch` (umoja33, umoja34 with the unit test updated): waking the screens with
   an external monitor attached ended the session ("Page flip for crtc_id is
   already scheduled", p14s, five times 2026-12-04 to 12-07). DPMS off clears
   both CRTCs, and on wake each output picks one in `ensure_crtc()`, where a

@@ -22,7 +22,8 @@ Description: Never give two outputs the same CRTC, and don't abort if it happens
  refresh_hardware_state, the destructor) updates the list. And should two
  outputs still meet on one CRTC, schedule_flip() logs it and returns false
  instead of throwing, so the caller sets the CRTC directly: a glitch rather
- than a lost session.
+ than a lost session. Mir's unit test for the old throw now checks the
+ flip is refused instead.
 Author: Umoja developers
 Forwarded: no
 Last-Update: 2026-12-07
@@ -253,3 +254,32 @@ index af2cacf..aa03992 100644
  
      int const drm_fd_;
      std::shared_ptr<PageFlipper> const page_flipper;
+diff --git a/tests/unit-tests/platforms/gbm-kms/kms/test_kms_page_flipper.cpp b/tests/unit-tests/platforms/gbm-kms/kms/test_kms_page_flipper.cpp
+index b6f9fd4..525087d 100644
+--- a/tests/unit-tests/platforms/gbm-kms/kms/test_kms_page_flipper.cpp
++++ b/tests/unit-tests/platforms/gbm-kms/kms/test_kms_page_flipper.cpp
+@@ -83,7 +83,7 @@ TEST_F(KMSPageFlipperTest, schedule_flip_calls_drm_page_flip)
+     page_flipper.schedule_flip(crtc_id, fb_id, connector_id);
+ }
+ 
+-TEST_F(KMSPageFlipperTest, double_schedule_flip_throws)
++TEST_F(KMSPageFlipperTest, double_schedule_flip_fails_without_flipping_again)
+ {
+     using namespace testing;
+ 
+@@ -94,11 +94,11 @@ TEST_F(KMSPageFlipperTest, double_schedule_flip_throws)
+     EXPECT_CALL(mock_drm, drmModePageFlip(drm_fd, crtc_id, fb_id, _, _))
+         .Times(1);
+ 
+-    page_flipper.schedule_flip(crtc_id, fb_id, connector_id);
++    EXPECT_TRUE(page_flipper.schedule_flip(crtc_id, fb_id, connector_id));
+ 
+-    EXPECT_THROW({
+-        page_flipper.schedule_flip(crtc_id, fb_id, connector_id);
+-    }, std::logic_error);
++    // A second flip on a CRTC with one pending is refused (so the caller
++    // sets the CRTC instead), not thrown, and doesn't reach the driver.
++    EXPECT_FALSE(page_flipper.schedule_flip(crtc_id, fb_id, connector_id));
+ }
+ 
+ TEST_F(KMSPageFlipperTest, wait_for_flip_handles_drm_event)
