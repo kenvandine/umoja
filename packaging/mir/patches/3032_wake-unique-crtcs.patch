@@ -1,0 +1,255 @@
+Description: Never give two outputs the same CRTC, and don't abort if it happens
+ On a laptop with an external monitor (p14s: eDP plus a DisplayPort
+ ultrawide on amdgpu), waking the screens after DPMS off often ended the
+ session: "Page flip for crtc_id is already scheduled" was thrown from
+ KMSPageFlipper::schedule_flip, the compositor exited and the session came
+ back fresh at the lock screen with every app gone (five times between
+ 2026-12-04 and 2026-12-07, each within two seconds of "screen on").
+ .
+ DPMS off clears both outputs' CRTCs. On wake each RealKMSOutput looks for
+ a CRTC again in ensure_crtc(), and find_crtc_for_connector() only skips
+ CRTCs the kernel already shows bound to a connector. Until an output has
+ set a mode, the CRTC it was given still looks free, so the other output
+ can be given the same one; its next page flip then finds the first
+ output's flip pending on that CRTC. Upstream knows the cause
+ (canonical/mir#3249, "the use of ensure_crtc() is fragile"; #3238 fixed
+ one case for grouped outputs only).
+ .
+ RealKMSOutput now records which CRTC each output holds, per DRM device,
+ in one list for the server (take_crtc). ensure_crtc() skips a CRTC another
+ output holds and picks a free one the connector can drive. Every place an
+ output drops or changes its CRTC (reset, clear_crtc, a failed set_crtc,
+ refresh_hardware_state, the destructor) updates the list. And should two
+ outputs still meet on one CRTC, schedule_flip() logs it and returns false
+ instead of throwing, so the caller sets the CRTC directly: a glitch rather
+ than a lost session.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-07
+---
+diff --git a/src/platforms/gbm-kms/server/kms/kms_page_flipper.cpp b/src/platforms/gbm-kms/server/kms/kms_page_flipper.cpp
+index deba17f..fe325bc 100644
+--- a/src/platforms/gbm-kms/server/kms/kms_page_flipper.cpp
++++ b/src/platforms/gbm-kms/server/kms/kms_page_flipper.cpp
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "kms_page_flipper.h"
++#include <mir/log.h>
+ #include <mir/graphics/display_report.h>
+ 
+ #include <stdexcept>
+@@ -66,7 +67,16 @@ bool mgg::KMSPageFlipper::schedule_flip(uint32_t crtc_id,
+     std::unique_lock lock{pf_mutex};
+ 
+     if (pending_page_flips.find(crtc_id) != pending_page_flips.end())
+-        BOOST_THROW_EXCEPTION(std::logic_error("Page flip for crtc_id is already scheduled"));
++    {
++        /*
++         * Two outputs on one CRTC. This used to throw, which ended the
++         * whole session on waking the screens; failing the flip makes the
++         * caller set the CRTC directly instead, which shows the frame.
++         */
++        mir::log_error("Page flip for CRTC %u is already scheduled (connector %u); setting the CRTC instead",
++                       crtc_id, connector_id);
++        return false;
++    }
+ 
+     pending_page_flips[crtc_id] = PageFlipEventData{crtc_id, connector_id, this};
+ 
+diff --git a/src/platforms/gbm-kms/server/kms/real_kms_output.cpp b/src/platforms/gbm-kms/server/kms/real_kms_output.cpp
+index 25208d4..c837f2b 100644
+--- a/src/platforms/gbm-kms/server/kms/real_kms_output.cpp
++++ b/src/platforms/gbm-kms/server/kms/real_kms_output.cpp
+@@ -25,6 +25,7 @@
+ #include <string.h> // strcmp
+ 
+ #include <boost/throw_exception.hpp>
++#include <map>
+ #include <system_error>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+@@ -52,6 +53,94 @@ bool kms_modes_are_equal(drmModeModeInfo const& info1, drmModeModeInfo const& in
+ }
+ }
+ 
++namespace
++{
++/*
++ * CRTCs this server has given to an output, by DRM device and CRTC id, with
++ * the connector holding each. The kernel only counts a CRTC as used once a
++ * mode is set on it, so two outputs that each look for a CRTC before either
++ * has set one (both screens waking from DPMS off, one compositor thread
++ * each) could be given the same one, and the second page flip on it threw
++ * "Page flip for crtc_id is already scheduled", taking the session down.
++ */
++std::mutex claims_mutex;
++std::map<std::pair<int, uint32_t>, uint32_t> claims;
++
++bool held_by_another(int drm_fd, uint32_t crtc_id, uint32_t connector_id)
++{
++    auto const found = claims.find({drm_fd, crtc_id});
++    return found != claims.end() && found->second != connector_id;
++}
++
++bool used_by_another_connector(mgk::DRMModeResources const& resources, uint32_t crtc_id, uint32_t connector_id)
++{
++    for (auto const& other : resources.connectors())
++    {
++        if (other->connector_id != connector_id &&
++            other->connection == DRM_MODE_CONNECTED &&
++            other->encoder_id)
++        {
++            auto const encoder = resources.encoder(other->encoder_id);
++            if (encoder && encoder->crtc_id == crtc_id)
++                return true;
++        }
++    }
++    return false;
++}
++
++/* A CRTC the connector can drive that nothing else holds, or null. */
++mgk::DRMModeCrtcUPtr free_crtc_for(int drm_fd, mgk::DRMModeConnectorUPtr const& connector)
++{
++    mgk::DRMModeResources resources{drm_fd};
++    uint32_t possible = 0;
++    for (int i = 0; i < connector->count_encoders; i++)
++    {
++        if (auto const encoder = resources.encoder(connector->encoders[i]))
++            possible |= encoder->possible_crtcs;
++    }
++
++    int index = 0;
++    for (auto& crtc : resources.crtcs())
++    {
++        if ((possible & (1u << index)) &&
++            !held_by_another(drm_fd, crtc->crtc_id, connector->connector_id) &&
++            !used_by_another_connector(resources, crtc->crtc_id, connector->connector_id))
++        {
++            return std::move(crtc);
++        }
++        index++;
++    }
++    return nullptr;
++}
++}
++
++void mgg::RealKMSOutput::take_crtc(kms::DRMModeCrtcUPtr crtc)
++{
++    std::lock_guard lock{claims_mutex};
++    take_crtc_locked(std::move(crtc));
++}
++
++void mgg::RealKMSOutput::take_crtc_locked(kms::DRMModeCrtcUPtr crtc)
++{
++    if (current_crtc)
++    {
++        auto const held = claims.find({drm_fd_, current_crtc->crtc_id});
++        if (held != claims.end() && held->second == connector->connector_id)
++            claims.erase(held);
++    }
++    current_crtc = std::move(crtc);
++    if (current_crtc)
++    {
++        auto const id = current_crtc->crtc_id;
++        if (held_by_another(drm_fd_, id, connector->connector_id))
++        {
++            mir::log_warning("Output %s is on CRTC %u, which another output was given",
++                             mgk::connector_name(connector).c_str(), id);
++        }
++        claims[{drm_fd_, id}] = connector->connector_id;
++    }
++}
++
+ mgg::RealKMSOutput::RealKMSOutput(
+     int drm_fd,
+     kms::DRMModeConnectorUPtr&& connector,
+@@ -83,6 +172,7 @@ mgg::RealKMSOutput::RealKMSOutput(
+ mgg::RealKMSOutput::~RealKMSOutput()
+ {
+     restore_saved_crtc();
++    take_crtc(nullptr);
+ }
+ 
+ uint32_t mgg::RealKMSOutput::id() const
+@@ -119,7 +209,7 @@ void mgg::RealKMSOutput::reset()
+     }
+ 
+     /* Discard previously current crtc */
+-    current_crtc = nullptr;
++    take_crtc(nullptr);
+ }
+ 
+ geom::Size mgg::RealKMSOutput::size() const
+@@ -163,7 +253,7 @@ bool mgg::RealKMSOutput::set_crtc(FBHandle const& fb)
+     if (ret)
+     {
+         mir::log_error("Failed to set CRTC: %s (%i)", mir::errno_to_cstr(-ret), -ret);
+-        current_crtc = nullptr;
++        take_crtc(nullptr);
+         return false;
+     }
+ 
+@@ -224,7 +314,7 @@ void mgg::RealKMSOutput::clear_crtc()
+         }
+     }
+ 
+-    current_crtc = nullptr;
++    take_crtc(nullptr);
+ }
+ 
+ bool mgg::RealKMSOutput::schedule_page_flip(FBHandle const& fb)
+@@ -327,7 +417,17 @@ bool mgg::RealKMSOutput::ensure_crtc()
+     // Update the connector as we may unexpectedly fail in find_crtc_and_index_for_connector()
+     // https://github.com/canonical/mir/issues/2661
+     connector = kms::get_connector(drm_fd_, connector->connector_id);
+-    current_crtc = mgk::find_crtc_for_connector(drm_fd_, connector);
++
++    std::lock_guard lock{claims_mutex};
++    auto crtc = mgk::find_crtc_for_connector(drm_fd_, connector);
++    if (crtc && held_by_another(drm_fd_, crtc->crtc_id, connector->connector_id))
++    {
++        /* Another output was given that CRTC and hasn't set a mode on it yet */
++        crtc = free_crtc_for(drm_fd_, connector);
++        if (!crtc)
++            mir::log_warning("No free CRTC for output %s", mgk::connector_name(connector).c_str());
++    }
++    take_crtc_locked(std::move(crtc));
+ 
+     return (current_crtc != nullptr);
+ }
+@@ -399,7 +499,7 @@ void mgg::RealKMSOutput::set_gamma(mg::GammaCurves const& gamma)
+ void mgg::RealKMSOutput::refresh_hardware_state()
+ {
+     connector = kms::get_connector(drm_fd_, connector->connector_id);
+-    current_crtc = nullptr;
++    kms::DRMModeCrtcUPtr crtc;
+ 
+     if (connector->encoder_id)
+     {
+@@ -407,9 +507,10 @@ void mgg::RealKMSOutput::refresh_hardware_state()
+ 
+         if (encoder->crtc_id)
+         {
+-            current_crtc = kms::get_crtc(drm_fd_, encoder->crtc_id);
++            crtc = kms::get_crtc(drm_fd_, encoder->crtc_id);
+         }
+     }
++    take_crtc(std::move(crtc));
+ }
+ 
+ namespace
+diff --git a/src/platforms/gbm-kms/server/kms/real_kms_output.h b/src/platforms/gbm-kms/server/kms/real_kms_output.h
+index af2cacf..aa03992 100644
+--- a/src/platforms/gbm-kms/server/kms/real_kms_output.h
++++ b/src/platforms/gbm-kms/server/kms/real_kms_output.h
+@@ -71,6 +71,9 @@ public:
+ private:
+     bool ensure_crtc();
+     void restore_saved_crtc();
++    /* Hold crtc (or none) as this output's, keeping the server's list of held CRTCs */
++    void take_crtc(kms::DRMModeCrtcUPtr crtc);
++    void take_crtc_locked(kms::DRMModeCrtcUPtr crtc);
+ 
+     int const drm_fd_;
+     std::shared_ptr<PageFlipper> const page_flipper;

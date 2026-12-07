@@ -43,4 +43,5 @@ dch --append "Don't leave the screen dimmed for good when the idle timeouts chan
 dch --append "Explicit sync: keep commits waiting for their fences in order instead of dropping a frame that is not ready yet, so games presenting with Vulkan MAILBOX while GPU bound keep updating."
 dch --append "Ask for high-priority EGL contexts for compositing where the driver allows it, so a game keeping the GPU busy does not hold up the desktop."
 dch --append "Send wl_surface.enter for a newly bound wl_output only after its geometry, modes and done, so Qt apps stop logging unexpected wl_surface.enter."
+dch --append "Never give two outputs the same CRTC when screens wake from DPMS off, and log instead of aborting if two meet on one, so waking a laptop with an external monitor no longer ends the session."
 echo "$PWD"
