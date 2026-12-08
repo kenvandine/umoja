@@ -66,17 +66,6 @@ fn main() {
         // The login screen (see greeter.rs): no session services, D-Bus
         // names or Xwayland, and display scales worked out afresh.
         greeter::prepare(DISPLAY_CONFIG_FILE);
-        // Always composite on the login screen. A screen with only the
-        // greeter's wallpaper on it (every screen but the one with the
-        // login card) is covered by one opaque client buffer, which Mir
-        // would hand straight to the display; on p14s (AMD) a 3440x1440
-        // dock monitor then showed the wallpaper smeared into horizontal
-        // streaks. Composited output is the same path the session uses.
-        // Mir patch 3011 reads this.
-        if std::env::var_os("MIR_DIRECT_SCANOUT").is_none() {
-            // SAFETY: still single-threaded here, before Mir starts.
-            unsafe { std::env::set_var("MIR_DIRECT_SCANOUT", "0") };
-        }
     }
     // Keyboard layout, repeat and pointer settings apply on the login
     // screen too (the lightdm user's, i.e. the system defaults).
