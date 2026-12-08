@@ -18,6 +18,20 @@ configure)
     update-alternatives --install /usr/share/xgreeters/lightdm-greeter.desktop \
         lightdm-greeter /usr/share/xgreeters/lightdm-umoja-greeter.desktop 90
 
+    # The greeter's compositor runs as the lightdm user and must open the
+    # GPU's card and render nodes itself (Mesa's EGL does). Without that
+    # it falls back to software buffers and, on a 3440x1440 dock monitor
+    # (AMD), the wallpaper came out as horizontal streaks. Done on every
+    # configure so upgrades fix machines installed earlier; the groups
+    # apply the next time LightDM starts a greeter.
+    if getent passwd lightdm >/dev/null 2>&1; then
+        for g in video render; do
+            if getent group "$g" >/dev/null 2>&1; then
+                adduser --quiet lightdm "$g" || true
+            fi
+        done
+    fi
+
     if [ -z "$2" ]; then
         mkdir -p "$STATE"
         previous=""
