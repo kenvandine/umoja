@@ -77,6 +77,7 @@ pub fn set_locked_hint(locked: bool) {
 
 /// Log Out: end the graphical session, as gnome-session does.
 pub fn terminate_session() {
+    umoja_common::compositor::mark_ending();
     let Some(conn) = bus::system_bus() else {
         return;
     };
