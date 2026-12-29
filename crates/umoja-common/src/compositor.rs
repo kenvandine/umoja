@@ -92,9 +92,10 @@ mod tests {
             s.read_exact(&mut request).unwrap();
             assert_eq!(request[..4], 1u32.to_ne_bytes());
             // wl_callback (object 2) done, 12 bytes.
-            for word in [2u32, 12 << 16, 0] {
-                s.write_all(&word.to_ne_bytes()).unwrap();
-            }
+            // The client stops reading after the header and hangs up, so a
+            // late write may fail: send it in one piece and don't mind.
+            let done: Vec<u8> = [2u32, 12 << 16, 0].iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let _ = s.write_all(&done);
         });
         assert!(answers(&path, Duration::from_secs(5)));
         server.join().unwrap();
