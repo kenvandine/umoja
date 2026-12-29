@@ -104,6 +104,10 @@ fi
 # loads. Only at login: the marker is gone once it has been shown, so a
 # compositor restart after a crash comes straight back.
 WELCOME_MARKER="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/umoja-welcome"
+# Set when logging out (umoja_common::compositor); the shell units don't
+# restart while it is there.
+ENDING_MARKER="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/umoja-ending"
+rm -f "$ENDING_MARKER"
 : > "$WELCOME_MARKER" 2>/dev/null
 
 # Stop the shell services when the compositor exits, however it exits, and
@@ -131,6 +135,7 @@ mir_pid=""
 stop_session() {
     [ $stopping = yes ] && return
     stopping=yes
+    : > "$ENDING_MARKER" 2>/dev/null
     systemctl --user stop --no-block umoja-session.target
     [ -n "$mir_pid" ] && kill -TERM "$mir_pid" 2>/dev/null
 }

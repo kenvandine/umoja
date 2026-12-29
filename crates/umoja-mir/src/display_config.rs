@@ -282,7 +282,9 @@ pub(crate) fn mir_name_of(kernel: &str) -> Option<String> {
 
 /// Mutter's words for the monitors seen so far, by product code and serial
 /// number.
-static SEEN: Mutex<BTreeMap<(u16, u32), hidpi::MonitorIdentity>> = Mutex::new(BTreeMap::new());
+/// None where two monitors share the numbers (same model, serial 0, told apart
+/// only by the text of their serial): Mir's name for them can't tell which is which.
+static SEEN: Mutex<BTreeMap<(u16, u32), Option<hidpi::MonitorIdentity>>> = Mutex::new(BTreeMap::new());
 
 /// Like `ports`, to look up a layout for these outputs from Mir's callbacks:
 /// reading an EDID can wait for the kernel to finish with a dock that was
@@ -292,7 +294,7 @@ pub(crate) fn ports_of(on: &[String]) -> Vec<Port> {
     let known = MONITORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let port = |(mir, monitor): (&String, &String)| {
-        let id = seen.get(&monitor_numbers(monitor)?)?.clone();
+        let id = seen.get(&monitor_numbers(monitor)?)?.clone()?;
         let spec = Spec {
             connector: String::new(),
             vendor: id.vendor,
@@ -320,7 +322,16 @@ pub(crate) fn ports() -> Vec<Port> {
             let mir = id.as_ref().and_then(|id| mir_name_for(&known, id)).unwrap_or(c.mir);
             if let Some(id) = &id {
                 let key = (id.product_code, id.serial_number);
-                SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(key, id.clone());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                match seen.get(&key) {
+                    Some(Some(other)) if other != id => {
+                        seen.insert(key, None);
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen.insert(key, Some(id.clone()));
+                    }
+                }
             }
             let unknown = || "unknown".to_string();
             let (vendor, product, serial) = id

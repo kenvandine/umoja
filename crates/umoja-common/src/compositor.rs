@@ -18,9 +18,25 @@ use std::time::Duration;
 /// dock's monitors after a resume has kept umoja-mir busy for five seconds.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Is there a compositor for this process to connect to?
+/// Marks that the session is being ended. The compositor still answers for a
+/// moment after this, so without it a shell unit that exits as the connection
+/// goes could start again in the dying session (the slow next login). Removed
+/// by bin/umoja-session at login.
+fn ending_marker() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("umoja-ending"))
+}
+
+/// Call when logging out, before anything exits.
+pub fn mark_ending() {
+    if let Some(m) = ending_marker() {
+        let _ = std::fs::write(m, b"");
+    }
+}
+
+/// Is there a compositor for this process to connect to, and is the session
+/// not on its way out?
 pub fn running() -> bool {
-    socket().is_some_and(|s| answers(&s, PATIENCE))
+    !ending_marker().is_some_and(|m| m.exists()) && socket().is_some_and(|s| answers(&s, PATIENCE))
 }
 
 /// The Wayland socket, found as libwayland does.

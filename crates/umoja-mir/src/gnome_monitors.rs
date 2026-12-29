@@ -547,7 +547,35 @@ pub(crate) fn save(layouts: &[Vec<MonitorConfig>]) -> std::io::Result<()> {
             None => tracing::warn!("this monitor layout can't be stored for GNOME"),
         }
     }
-    if xml == before { Ok(()) } else { std::fs::write(file(), xml) }
+    if xml == before {
+        return Ok(());
+    }
+    if !before.is_empty() {
+        // Once, so that what GNOME had saved can be got back.
+        let backup = file().with_extension("xml.umoja-backup");
+        if !backup.exists() {
+            let _ = std::fs::write(backup, &before);
+        }
+    }
+    write_atomic(&file(), &xml, None)
+}
+
+/// Write the file whole or not at all: mutter rejects a truncated one, and
+/// would lose every layout in it. `time` is the modification time to give it.
+fn write_atomic(path: &std::path::Path, content: &str, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
+    let tmp = path.with_extension("xml.umoja-tmp");
+    let write = || -> std::io::Result<()> {
+        let f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut &f, content.as_bytes())?;
+        if let Some(time) = time {
+            f.set_modified(time)?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// The monitors are on other connectors than before: let GNOME find their
@@ -556,13 +584,10 @@ pub(crate) fn monitors_moved() {
     let path = file();
     let Ok(xml) = std::fs::read_to_string(&path) else { return };
     let Some(new) = learn_ports(&xml, &crate::display_config::ports()) else { return };
-    let time = std::fs::metadata(&path).and_then(|m| m.modified());
-    if let Err(e) = std::fs::write(&path, new) {
+    // No new choice of the user's to import at the next login: keep the time.
+    let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if let Err(e) = write_atomic(&path, &new, time) {
         return tracing::warn!(error = %e, "could not update monitors.xml");
-    }
-    // No new choice of the user's to import at the next login.
-    if let (Ok(time), Ok(f)) = (time, std::fs::File::options().write(true).open(&path)) {
-        let _ = f.set_modified(time);
     }
     tracing::info!("stored GNOME's monitor layouts for the new connectors too");
 }
