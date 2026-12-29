@@ -14,6 +14,7 @@ pub mod calendar;
 #[cfg(feature = "blur")]
 pub mod blur;
 pub mod clock;
+pub mod compositor;
 pub mod crashes;
 pub mod dbus;
 pub mod explain;

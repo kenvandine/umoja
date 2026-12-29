@@ -58,6 +58,13 @@ const APP_ID: &str = "org.umoja.Panel";
 const PANEL_HEIGHT: i32 = 32;
 
 fn main() -> glib::ExitCode {
+    // Asked by the shell's systemd units before they start (compositor.rs).
+    if std::env::args().any(|a| a == "--compositor-running") {
+        return match umoja_common::compositor::running() {
+            true => glib::ExitCode::SUCCESS,
+            false => glib::ExitCode::FAILURE,
+        };
+    }
     umoja_common::init_logging("umoja-panel");
     i18n::init();
     // The welcome screen shown while the desktop loads (welcome.rs).

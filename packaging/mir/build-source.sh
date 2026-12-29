@@ -50,4 +50,5 @@ dch --append "Xwayland: set the X11 primary output from the shell's (mir_primary
 dch --append "Xwayland: go fullscreen on the monitor the client moved its window to."
 dch --append "Survive monitors and docks changing while a frame is being drawn (unplugging, or resuming from suspend on a dock), which could end the session."
 dch --append "Leave the other monitors on when one changes or a laptop's lid closes, instead of setting every one up again (a second of black)."
+dch --append "Don't disconnect a client that maps a layer or lock surface while every monitor is off (resuming on a dock lost the panel and lock screen)."
 echo "$PWD"
