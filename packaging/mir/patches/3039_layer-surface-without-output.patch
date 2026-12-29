@@ -1,0 +1,60 @@
+Description: Don't disconnect clients that map a surface while no output is on
+ Resuming a docked laptop left the session locked with no lock screen or
+ panel (2026-12-28): umoja-panel was disconnected with "Exception processing
+ Surface::commit() request: width must be positive".
+ .
+ With every output off, or gone while a dock's monitors are set up again,
+ the window manager has no area to place an attached surface in, and gives
+ one that ignores exclusion zones a size of 0x0 (less than that with
+ margins). The layer surface was configured with that size, and when the
+ client acked it, it was taken as the client asking for a window that size,
+ which the window manager rejects by throwing.
+ .
+ - Layer surfaces: an axis with nothing to stretch along is left to the
+   client (0 in the configure event), and acking it asks for nothing.
+ - Lock surfaces: no size is asked for, or sent, until there is an output.
+ .
+ Both are configured with the real size once an output is active.
+Author: Umoja developers
+Forwarded: no
+Last-Update: 2026-12-28
+---
+diff --git a/src/server/frontend_wayland/layer_shell_v1.cpp b/src/server/frontend_wayland/layer_shell_v1.cpp
+index a26c0d8..219ba2f 100644
+--- a/src/server/frontend_wayland/layer_shell_v1.cpp
++++ b/src/server/frontend_wayland/layer_shell_v1.cpp
+@@ -488,6 +488,19 @@ void mf::LayerSurfaceV1::configure()
+         configure_size.height = client_size.committed().height;
+     }
+ 
++    // There is nothing to stretch along while no output is active (screens off, or being set up again after a dock was
++    // plugged in or a resume), and margins can be larger than what there is. The client then picks a size (we send 0),
++    // and is configured again once there is an output. Were the size kept, acking it would ask for a window of that size.
++    if (configure_size.width && configure_size.width.value() <= geom::Width{0})
++    {
++        configure_size.width = std::nullopt;
++    }
++
++    if (configure_size.height && configure_size.height.value() <= geom::Height{0})
++    {
++        configure_size.height = std::nullopt;
++    }
++
+     auto const serial = Resource::client->next_serial(nullptr);
+     if (!inflight_configures.empty() && serial <= inflight_configures.back().first)
+         BOOST_THROW_EXCEPTION(std::runtime_error("Generated invalid configure serial"));
+diff --git a/src/server/frontend_wayland/session_lock_v1.cpp b/src/server/frontend_wayland/session_lock_v1.cpp
+index 6a52dda..86d1cf2 100644
+--- a/src/server/frontend_wayland/session_lock_v1.cpp
++++ b/src/server/frontend_wayland/session_lock_v1.cpp
+@@ -318,6 +318,10 @@ void mf::SessionLockSurfaceV1::ack_configure(uint32_t serial)
+ 
+ void mf::SessionLockSurfaceV1::handle_resize(std::optional<geom::Point> const&, geom::Size const& new_size)
+ {
++    // While no output is active there is nothing to cover. The surface is resized again once there is.
++    if (new_size.width <= geom::Width{0} || new_size.height <= geom::Height{0})
++        return;
++
+     set_pending_width(new_size.width);
+     set_pending_height(new_size.height);
+     auto const serial = Resource::client->next_serial(nullptr);

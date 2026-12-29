@@ -11,16 +11,19 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# GTK exits with status 1 when it loses the compositor. Mostly that is at
+# logout (or a compositor crash, after which umoja-session starts the whole
+# target again), and then don't restart into the dying session: a restart
+# there woke xdg-desktop-portal-gtk with no display, and its stuck D-Bus
+# activation made the next login wait two minutes on portal timeouts. But the
+# compositor can also drop just this client and carry on, and the session was
+# left without a shell, or locked with no lock screen. So start only if the
+# compositor answers; if not, the unit is skipped and stays stopped.
+ExecCondition=/usr/bin/umoja-panel --compositor-running
 ExecStart=/usr/bin/umoja-dock
 Restart=always
 # Restart well inside the 200 ms crash-recovery budget.
 RestartSec=100ms
-# GTK exits with status 1 when it loses the compositor. That only happens
-# at logout (or a compositor crash, after which umoja-session starts the
-# whole target again), so don't restart into the dying session: a restart
-# there woke xdg-desktop-portal-gtk with no display, and its stuck D-Bus
-# activation made the next login wait two minutes on portal timeouts.
-RestartPreventExitStatus=1
 Slice=session.slice
 
 [Install]

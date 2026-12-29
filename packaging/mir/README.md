@@ -269,3 +269,8 @@ When the archive moves to a new Mir, bump `UPSTREAM` (and refresh the patch).
   black for about a second. The gbm-kms display rebuilt all its sinks for any
   change, and dropping the framebuffer on screen makes the kernel turn that
   output off. Sinks whose outputs scan out the same as before are now kept.
+- `patches/3039_layer-surface-without-output.patch` (umoja38): resuming on a
+  dock left the session locked without a lock screen. While no output is on,
+  a layer surface that ignores exclusive zones was given a size of 0x0, and a
+  client that acked it was disconnected ("width must be positive"). Such a
+  surface now picks its own size until there is an output.
