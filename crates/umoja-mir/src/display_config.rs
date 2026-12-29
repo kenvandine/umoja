@@ -6,9 +6,10 @@
 //! steps), and applies arrangement, scale, rotation and refresh rate.
 //!
 //! Applying writes Mir's `~/.config/umoja-mir.display` (Mir reloads it live)
-//! and, for persistent changes, GNOME's `~/.config/monitors.xml`, so the
-//! layout carries over between the Umoja and GNOME sessions.
+//! and, for persistent changes, adds to GNOME's `~/.config/monitors.xml`
+//! (gnome_monitors.rs), so the layout carries over between the sessions.
 
+use crate::gnome_monitors::{self, Port, Spec};
 use crate::outputs::{self, MonitorConfig};
 use crate::tiling::Rect;
 use std::collections::{BTreeMap, HashMap};
@@ -103,7 +104,7 @@ fn changed() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let stored = |names: &[String]| outputs::stored_primary(names);
+    let stored = |names: &[String]| gnome_monitors::stored_primary(names);
     let id = primary_id(&map, chosen.as_ref(), stored).unwrap_or(-1);
     let old = PRIMARY_ID.swap(id, Ordering::SeqCst);
     if old != id {
@@ -277,6 +278,88 @@ pub(crate) fn mir_name_of(kernel: &str) -> Option<String> {
         .into_iter()
         .find(|c| c.name == kernel && c.status == "connected")
         .map(|c| c.mir)
+}
+
+/// Mutter's words for the monitors seen so far, by product code and serial
+/// number.
+static SEEN: Mutex<BTreeMap<(u16, u32), hidpi::MonitorIdentity>> = Mutex::new(BTreeMap::new());
+
+/// Like `ports`, to look up a layout for these outputs from Mir's callbacks:
+/// reading an EDID can wait for the kernel to finish with a dock that was
+/// just plugged in, so only do it for a monitor not seen before. The kernel's
+/// connector names are left out.
+pub(crate) fn ports_of(on: &[String]) -> Vec<Port> {
+    let known = MONITORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let port = |(mir, monitor): (&String, &String)| {
+        let id = seen.get(&monitor_numbers(monitor)?)?.clone();
+        let spec = Spec {
+            connector: String::new(),
+            vendor: id.vendor,
+            product: id.product,
+            serial: id.serial,
+        };
+        spec.has_serial().then(|| Port { mir: mir.clone(), spec })
+    };
+    let all: Option<Vec<Port>> = known.iter().map(port).collect();
+    match all {
+        Some(all) if on.iter().all(|n| known.contains_key(n)) => all,
+        _ => ports(),
+    }
+}
+
+/// The connected monitors, by Mir's name for their connector and by mutter's
+/// name for them.
+pub(crate) fn ports() -> Vec<Port> {
+    let known = MONITORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    kernel_connectors()
+        .into_iter()
+        .filter(|c| c.status == "connected")
+        .map(|c| {
+            let id = std::fs::read(c.path.join("edid")).ok().and_then(|e| hidpi::edid_identity(&e));
+            let mir = id.as_ref().and_then(|id| mir_name_for(&known, id)).unwrap_or(c.mir);
+            if let Some(id) = &id {
+                let key = (id.product_code, id.serial_number);
+                SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(key, id.clone());
+            }
+            let unknown = || "unknown".to_string();
+            let (vendor, product, serial) = id
+                .map(|id| (id.vendor, id.product, id.serial))
+                .unwrap_or_else(|| (unknown(), unknown(), unknown()));
+            Port { mir, spec: Spec { connector: outputs::gnome_connector(&c.name), vendor, product, serial } }
+        })
+        .collect()
+}
+
+/// The product code and serial number in one of MONITORS
+/// (shim/monitor_identity.cpp: ".../product code/serial/number").
+fn monitor_numbers(monitor: &str) -> Option<(u16, u32)> {
+    let mut parts = monitor.rsplit('/');
+    let number = parts.next()?.parse().ok()?;
+    Some((parts.nth(1)?.parse().ok()?, number))
+}
+
+/// The connector Mir has a monitor on, going by what Mir read from it.
+fn mir_name_for(known: &Monitors, id: &hidpi::MonitorIdentity) -> Option<String> {
+    let mut found = known
+        .iter()
+        .filter(|(_, monitor)| monitor_numbers(monitor) == Some((id.product_code, id.serial_number)));
+    let (name, _) = found.next()?;
+    found.next().is_none().then(|| name.clone())
+}
+
+/// The rate of the kernel's mode that a config means.
+pub(crate) fn exact_rate(c: &MonitorConfig) -> f64 {
+    nearest_rate(&kernel_mode_rates(&c.connector), c)
+}
+
+fn nearest_rate(modes: &[(u32, u32, f64)], c: &MonitorConfig) -> f64 {
+    modes
+        .iter()
+        .filter(|(w, h, rate)| (*w, *h) == (c.width, c.height) && (rate - c.rate).abs() < 0.1)
+        .map(|m| m.2)
+        .min_by(|a, b| (a - c.rate).abs().total_cmp(&(b - c.rate).abs()))
+        .unwrap_or(c.rate)
 }
 
 /// Every mode of a connector with its refresh rate, preferred first. The
@@ -838,7 +921,11 @@ fn parse_monitors(lines: &str) -> Monitors {
 }
 
 pub fn monitors_identified(lines: &str) {
-    *MONITORS.lock().unwrap_or_else(|e| e.into_inner()) = parse_monitors(lines);
+    let now = parse_monitors(lines);
+    let before = std::mem::replace(&mut *MONITORS.lock().unwrap_or_else(|e| e.into_inner()), now.clone());
+    if before != now {
+        changed(); // the stored primary goes by the monitors
+    }
 }
 
 /// Old connector -> new, for monitors that `saved` has on another connector
@@ -874,29 +961,14 @@ fn rename_in_display(yaml: &str, moved: &Monitors) -> String {
     out
 }
 
-/// A `monitors.xml` with its connectors renamed.
-fn rename_in_monitors_xml(xml: &str, moved: &Monitors) -> String {
-    const OPEN: &str = "<connector>";
-    let mut parts = xml.split(OPEN);
-    let mut out = parts.next().unwrap_or("").to_string();
-    for part in parts {
-        out.push_str(OPEN);
-        let (name, rest) = part.split_at(part.find('<').unwrap_or(0));
-        let new = moved.iter().find(|(old, _)| {
-            name == old.as_str() || name == outputs::gnome_connector(old)
-        });
-        match new {
-            Some((_, new)) => out.push_str(&outputs::gnome_connector(new)),
-            None => out.push_str(name),
-        }
-        out.push_str(rest);
-    }
-    out
-}
-
 /// Which monitor each connector in the saved layout stands for.
 fn monitors_file(display_file: &str) -> std::path::PathBuf {
     outputs::config_dir().join(format!("{display_file}.monitors"))
+}
+
+/// The saved layout was written for the connectors as they are now.
+pub(crate) fn forget_monitors(display_file: &str) {
+    let _ = std::fs::remove_file(monitors_file(display_file));
 }
 
 /// Keep the saved layout with the monitors it is for. The files name
@@ -929,8 +1001,6 @@ fn follow_moved_monitors(display_file: &str) -> bool {
                 .inspect_err(|e| tracing::warn!(error = %e, "could not update display config"))
                 .is_ok()
         };
-        // The .display file last: if monitors.xml is newer it is imported.
-        rename(dir.join("monitors.xml"), rename_in_monitors_xml);
         rename(lid_open_file(display_file), rename_in_display);
         rewritten = rename(dir.join(display_file), rename_in_display);
         let rename_chosen = |chosen: &mut Option<(Vec<String>, String)>| {
@@ -945,6 +1015,7 @@ fn follow_moved_monitors(display_file: &str) -> bool {
             rename_chosen(&mut hidden.chosen);
         }
     }
+    gnome_monitors::monitors_moved();
     let lines: String = keep.iter().map(|(c, m)| format!("{c}\t{m}\n")).collect();
     if let Err(e) = std::fs::write(&file, lines) {
         tracing::warn!(error = %e, "could not save which monitor is where");
@@ -997,11 +1068,8 @@ fn with_hidden_panel(mut configs: Vec<MonitorConfig>) -> Vec<MonitorConfig> {
 
 /// `configs` with the panel back on, right of the other monitors: what to
 /// keep of a layout chosen in Settings while the lid is closed.
-fn with_panel_on(mut configs: Vec<MonitorConfig>, panels: &[MonitorConfig]) -> Vec<MonitorConfig> {
-    let logical_width = |c: &MonitorConfig| {
-        let across = if matches!(c.rotation, "left" | "right") { c.height } else { c.width };
-        (across as f64 / c.scale.max(0.1)).round() as i32
-    };
+pub(crate) fn with_panel_on(mut configs: Vec<MonitorConfig>, panels: &[MonitorConfig]) -> Vec<MonitorConfig> {
+    let logical_width = |c: &MonitorConfig| c.logical_size().0;
     configs.retain(|c| !panels.iter().any(|p| p.connector == c.connector));
     let mut x = configs.iter().filter(|c| c.enabled).map(|c| c.x + logical_width(c)).max().unwrap_or(0);
     for p in panels {
@@ -1095,7 +1163,7 @@ fn sync_lid(display_file: &str) -> bool {
             names.sort_unstable();
             let before = chosen.clone();
             // Unless there is a choice for just these monitors already.
-            if outputs::stored_primary(&names).is_none()
+            if gnome_monitors::stored_primary(&names).is_none()
                 && let Some(p) = on.iter().find(|c| c.primary)
             {
                 *chosen = Some((names, p.connector.clone()));
@@ -1253,26 +1321,26 @@ impl DisplayConfig {
         if method == 0 {
             return Ok(());
         }
-        let dir = outputs::config_dir();
-        let yaml = outputs::render_display_yaml(&[with_hidden_panel(configs.clone())]);
-        std::fs::write(dir.join(self.display_file), yaml)
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        // GNOME's file first: if it is the newer one it is imported at login.
         if method == 2 {
+            let mut layouts = vec![configs.clone()];
             // With the lid closed, Settings doesn't know of the panel. Keep it
             // in what is stored, and for when the lid opens.
-            let mut keep = configs.clone();
             if let Some(hidden) = HIDDEN_PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                keep = with_panel_on(keep, &hidden.panels);
+                let keep = with_panel_on(configs.clone(), &hidden.panels);
                 hidden.chosen = chosen_in(&keep);
                 std::fs::write(
                     lid_open_file(self.display_file),
                     outputs::render_display_yaml(std::slice::from_ref(&keep)),
                 )
                 .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                layouts.push(keep);
             }
-            std::fs::write(dir.join("monitors.xml"), outputs::render_monitors_xml(&keep))
-                .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+            gnome_monitors::save(&layouts).map_err(|e| fdo::Error::Failed(e.to_string()))?;
         }
+        let yaml = outputs::render_display_yaml(&[with_hidden_panel(configs.clone())]);
+        std::fs::write(outputs::config_dir().join(self.display_file), yaml)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         tracing::info!(
             method,
             outputs = configs.len(),
@@ -1320,7 +1388,7 @@ pub const SWITCH_EXTERNAL: u32 = 2;
 pub const SWITCH_BUILTIN: u32 = 3;
 
 /// A laptop's own panel.
-fn is_builtin(connector: &str) -> bool {
+pub(crate) fn is_builtin(connector: &str) -> bool {
     ["eDP", "LVDS", "DSI"].iter().any(|p| connector.starts_with(p))
 }
 
@@ -1433,13 +1501,14 @@ pub fn switch_config(mode: u32) -> bool {
     let Some(configs) = switch_configs(mode, &connectors, &current, &kernel_modes) else {
         return false;
     };
-    let dir = outputs::config_dir();
+    if let Err(e) = gnome_monitors::save(std::slice::from_ref(&configs)) {
+        tracing::warn!(error = %e, "switch monitors: could not update monitors.xml");
+    }
     let yaml = outputs::render_display_yaml(std::slice::from_ref(&configs));
-    if let Err(e) = std::fs::write(dir.join(file), yaml) {
+    if let Err(e) = std::fs::write(outputs::config_dir().join(file), yaml) {
         tracing::warn!(error = %e, "switch monitors: could not write the layout");
         return false;
     }
-    let _ = std::fs::write(dir.join("monitors.xml"), outputs::render_monitors_xml(&configs));
     tracing::info!(mode, "switched display mode");
     true
 }
@@ -1578,12 +1647,6 @@ mod tests {
         assert_eq!(
             default_layout_outputs(&out).unwrap(),
             [("DisplayPort-9".to_string(), true), ("DisplayPort-8".to_string(), false)]
-        );
-        let hdmi = m(&[("HDMI-A-1", "HDMI-A-2")]);
-        let xml = "<a><connector>HDMI-1</connector></a><b><connector>eDP-1</connector></b>";
-        assert_eq!(
-            rename_in_monitors_xml(xml, &hdmi),
-            "<a><connector>HDMI-2</connector></a><b><connector>eDP-1</connector></b>"
         );
     }
 
@@ -1752,6 +1815,30 @@ mod tests {
     }
 
     #[test]
+    fn finds_monitors_by_what_mir_read() {
+        let known = parse_monitors(
+            "DisplayPort-10\tMaker/Monitor 27/2874/SN1/1001\nDisplayPort-11\tMaker/Monitor 27/2874/SN2/1002\n",
+        );
+        let id = |serial_number| hidpi::MonitorIdentity {
+            vendor: "ACR".into(),
+            product: "Monitor 27".into(),
+            serial: "SN".into(),
+            product_code: 2874,
+            serial_number,
+        };
+        assert_eq!(mir_name_for(&known, &id(1002)).as_deref(), Some("DisplayPort-11"));
+        assert_eq!(mir_name_for(&known, &id(1)), None);
+        let twins = parse_monitors("DisplayPort-1\ta/b/2874//0\nDisplayPort-2\ta/b/2874//0\n");
+        assert_eq!(mir_name_for(&twins, &id(0)), None);
+        // Mir's rates have two decimals.
+        let modes = [(2560, 1440, 59.951), (2560, 1440, 143.9912), (2560, 1440, 144.0004), (1920, 1080, 143.99)];
+        let at = |rate| MonitorConfig { width: 2560, height: 1440, rate, ..Default::default() };
+        assert_eq!(nearest_rate(&modes, &at(143.99)), 143.9912);
+        assert_eq!(nearest_rate(&modes, &at(144.0)), 144.0004);
+        assert_eq!(nearest_rate(&modes, &at(75.0)), 75.0);
+    }
+
+    #[test]
     fn mir_counts_ports_of_each_type() {
         let card = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         // A dock's monitors on a laptop with two ports of its own.
@@ -1798,6 +1885,9 @@ mod tests {
             if c.status != "disconnected" {
                 println!("  {:?}", kernel_mode_rates(&c.mir));
             }
+        }
+        for p in ports() {
+            println!("{p:?}");
         }
     }
 

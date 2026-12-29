@@ -14,6 +14,7 @@ mod edge_pressure;
 mod eis;
 mod ffi;
 mod gestures;
+mod gnome_monitors;
 mod gpu;
 mod greeter;
 mod hot_corner;
@@ -72,6 +73,8 @@ fn main() {
     // screen too (the lightdm user's, i.e. the system defaults).
     input::start_watching();
     peripherals::start_watching();
+    // Asked before the layout file is written to.
+    let gnome_changed = !greeter && gnome_monitors::changed_since(DISPLAY_CONFIG_FILE);
     if !greeter {
         // Before Mir and the GNOME import read it.
         display_config::restore_lid_open_layout(DISPLAY_CONFIG_FILE);
@@ -81,7 +84,7 @@ fn main() {
         greeter::start_idle();
         display_config::start_greeter(DISPLAY_CONFIG_FILE);
     } else {
-        outputs::import_gnome_monitors(DISPLAY_CONFIG_FILE);
+        outputs::import_gnome_monitors(DISPLAY_CONFIG_FILE, gnome_changed);
         display_config::start(DISPLAY_CONFIG_FILE);
         shell::start();
         // Screen sharing, remote desktop and input capture for the portals.

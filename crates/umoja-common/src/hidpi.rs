@@ -134,6 +134,42 @@ pub fn edid_size_mm(edid: &[u8]) -> Option<(u32, u32)> {
     Some((edid[21] as u32 * 10, edid[22] as u32 * 10))
 }
 
+/// Who made a monitor and which one it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorIdentity {
+    pub vendor: String,
+    /// The name, else the product code in hex.
+    pub product: String,
+    /// The serial number as text, else in hex.
+    pub serial: String,
+    pub product_code: u16,
+    pub serial_number: u32,
+}
+
+/// A monitor's identity, in the words mutter has for it (meta-output.c): it
+/// is compared with those in GNOME's monitors.xml.
+pub fn edid_identity(edid: &[u8]) -> Option<MonitorIdentity> {
+    if !is_edid(edid) {
+        return None;
+    }
+    let maker = u16::from_be_bytes([edid[8], edid[9]]);
+    let vendor = [10, 5, 0].map(|shift| (b'@' + (maker >> shift & 31) as u8) as char).iter().collect();
+    let product_code = u16::from_le_bytes([edid[10], edid[11]]);
+    let serial_number = u32::from_le_bytes([edid[12], edid[13], edid[14], edid[15]]);
+    let text = |tag: u8| {
+        let d = edid[54..126].chunks(18).rfind(|d| d[..3] == [0, 0, 0] && d[3] == tag)?;
+        let text = d[5..].split(|b| matches!(b, b'\n' | 0)).next()?;
+        std::str::from_utf8(text).ok().filter(|t| !t.is_empty()).map(str::to_string)
+    };
+    Some(MonitorIdentity {
+        vendor,
+        product: text(0xfc).unwrap_or_else(|| format!("0x{product_code:04x}")),
+        serial: text(0xff).unwrap_or_else(|| format!("0x{serial_number:08x}")),
+        product_code,
+        serial_number,
+    })
+}
+
 fn is_edid(edid: &[u8]) -> bool {
     edid.len() >= 128 && edid[0..8] == [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]
 }
@@ -248,6 +284,20 @@ mod tests {
         d[14] = 0x10; // upper nibbles: width 302 = 0x12e, height 189 = 0x0bd
         assert_eq!(parse_edid(&edid), Some((2880, 1800, 302, 189)));
         assert_eq!(parse_edid(&edid[..64]), None);
+    }
+
+    #[test]
+    fn edid_identity_as_mutter_has_it() {
+        let mut edid = vec![0u8; 128];
+        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[8..16].copy_from_slice(&[0x04, 0x72, 0x3a, 0x0b, 0x78, 0x56, 0x34, 0x02]);
+        let id = edid_identity(&edid).unwrap();
+        assert_eq!((&*id.vendor, &*id.product, &*id.serial), ("ACR", "0x0b3a", "0x02345678"));
+        edid[72..90].copy_from_slice(b"\0\0\0\xfc\0Monitor 27\n  ");
+        edid[90..108].copy_from_slice(b"\0\0\0\xff\x001234567890123");
+        let id = edid_identity(&edid).unwrap();
+        assert_eq!((&*id.product, &*id.serial), ("Monitor 27", "1234567890123"));
+        assert_eq!((id.product_code, id.serial_number), (0x0b3a, 0x02345678));
     }
 
     #[test]

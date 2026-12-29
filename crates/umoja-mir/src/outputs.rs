@@ -1,18 +1,15 @@
 //! Multi-monitor support.
 //!
 //! * `neighbor` picks the monitor in a direction for `move-to-monitor-*`.
-//! * `import_gnome_monitors` converts GNOME's `~/.config/monitors.xml`
-//!   (written by gnome-control-center's Displays panel) into Mir's
-//!   `~/.config/umoja-mir.display`, so a user switching from Ubuntu's GNOME
-//!   session keeps their arrangement, scale, rotation and refresh rate.
-//!   Mir watches that file and reapplies it live.
-//!
-//! TODO(phase 4): implement `org.gnome.Mutter.DisplayConfig` so the Displays
-//! panel can change layouts live without the monitors.xml round trip.
+//! * `render_display_yaml` writes Mir's `~/.config/umoja-mir.display`. Mir
+//!   watches that file and reapplies it live.
+//! * `import_gnome_monitors` starts from GNOME's layout (gnome_monitors.rs),
+//!   so a user switching from Ubuntu's GNOME session keeps their arrangement,
+//!   scale, rotation and refresh rate.
 
 use crate::tiling::Rect;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -77,6 +74,17 @@ pub(crate) struct MonitorConfig {
     pub enabled: bool,
 }
 
+impl MonitorConfig {
+    /// Its size on the desktop.
+    pub fn logical_size(&self) -> (i32, i32) {
+        let size = |px: u32| (px as f64 / self.scale.max(0.1)).round() as i32;
+        match self.rotation {
+            "left" | "right" => (size(self.height), size(self.width)),
+            _ => (size(self.width), size(self.height)),
+        }
+    }
+}
+
 /// Mutter names HDMI-A connectors "HDMI-n"; Mir uses the kernel's "HDMI-A-n".
 pub(crate) fn mir_connector(name: &str) -> String {
     match name
@@ -86,118 +94,6 @@ pub(crate) fn mir_connector(name: &str) -> String {
         Some(n) => format!("HDMI-A-{n}"),
         None => name.to_string(),
     }
-}
-
-fn mir_orientation(rotation: &str) -> &'static str {
-    match rotation {
-        "left" => "left",
-        "right" => "right",
-        "upside_down" => "inverted",
-        _ => "normal",
-    }
-}
-
-fn child_text<'a>(node: roxmltree::Node<'a, 'a>, path: &[&str]) -> Option<&'a str> {
-    let mut n = node;
-    for name in path {
-        n = n.children().find(|c| c.has_tag_name(*name))?;
-    }
-    n.text().map(str::trim)
-}
-
-/// Parse monitors.xml; returns one layout per `<configuration>`.
-fn parse_monitors_xml(xml: &str) -> Option<Vec<Vec<MonitorConfig>>> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
-    let mut layouts = Vec::new();
-    for conf in doc
-        .root_element()
-        .children()
-        .filter(|c| c.has_tag_name("configuration"))
-    {
-        let mut outputs = Vec::new();
-        for lm in conf.children().filter(|c| c.has_tag_name("logicalmonitor")) {
-            let x = child_text(lm, &["x"])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let y = child_text(lm, &["y"])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let scale = child_text(lm, &["scale"])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1.0);
-            let primary = child_text(lm, &["primary"]) == Some("yes");
-            let rotation =
-                mir_orientation(child_text(lm, &["transform", "rotation"]).unwrap_or("normal"));
-            for mon in lm.children().filter(|c| c.has_tag_name("monitor")) {
-                let Some(connector) = child_text(mon, &["monitorspec", "connector"]) else {
-                    continue;
-                };
-                outputs.push(MonitorConfig {
-                    connector: mir_connector(connector),
-                    x,
-                    y,
-                    scale,
-                    width: child_text(mon, &["mode", "width"])
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0),
-                    height: child_text(mon, &["mode", "height"])
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0),
-                    rate: child_text(mon, &["mode", "rate"])
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(60.0),
-                    rotation,
-                    primary,
-                    enabled: true,
-                });
-            }
-        }
-        for disabled in conf.children().filter(|c| c.has_tag_name("disabled")) {
-            for spec in disabled
-                .children()
-                .filter(|c| c.has_tag_name("monitorspec"))
-            {
-                if let Some(connector) = child_text(spec, &["connector"]) {
-                    outputs.push(MonitorConfig {
-                        connector: mir_connector(connector),
-                        enabled: false,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        if !outputs.is_empty() {
-            layouts.push(outputs);
-        }
-    }
-    Some(layouts)
-}
-
-/// The primary monitor GNOME stored in `~/.config/monitors.xml` for this
-/// set of connected outputs (Mir names), as mutter picks it on hotplug.
-pub(crate) fn stored_primary(connected: &[String]) -> Option<String> {
-    let xml = std::fs::read_to_string(config_dir().join("monitors.xml")).ok()?;
-    primary_in_layouts(&parse_monitors_xml(&xml)?, connected)
-}
-
-fn primary_in_layouts(layouts: &[Vec<MonitorConfig>], connected: &[String]) -> Option<String> {
-    let mut want: Vec<&str> = connected.iter().map(String::as_str).collect();
-    want.sort_unstable();
-    layouts.iter().find_map(|layout| {
-        let mut have: Vec<&str> = layout
-            .iter()
-            .filter(|o| o.enabled)
-            .map(|o| o.connector.as_str())
-            .collect();
-        have.sort_unstable();
-        if have != want {
-            return None;
-        }
-        layout
-            .iter()
-            .find(|o| o.enabled && o.primary)
-            .map(|o| o.connector.clone())
-    })
 }
 
 fn layout_name(outputs: &[MonitorConfig]) -> String {
@@ -237,6 +133,45 @@ pub(crate) fn render_display_yaml(layouts: &[Vec<MonitorConfig>]) -> String {
     y
 }
 
+/// The `default` layout of a `.display` file, as `render_display_yaml` writes
+/// it (without the primary monitor, which it doesn't have).
+pub(crate) fn parse_display_yaml(yaml: &str) -> Option<Vec<MonitorConfig>> {
+    let mut lines = yaml.lines().skip_while(|l| l.trim_end() != "  default:");
+    lines.next()?;
+    let mut out: Vec<MonitorConfig> = Vec::new();
+    for l in lines.take_while(|l| l.starts_with("   ")) {
+        let Some((key, value)) = l.trim().split_once(':') else { continue };
+        let value = value.trim();
+        match l.len() - l.trim_start().len() {
+            6 => out.push(MonitorConfig {
+                connector: key.to_string(),
+                enabled: true,
+                scale: 1.0,
+                rotation: "normal",
+                ..Default::default()
+            }),
+            8 => {
+                let Some(c) = out.last_mut() else { continue };
+                match key {
+                    "state" => c.enabled = value != "disabled",
+                    "scale" => c.scale = value.parse().ok()?,
+                    "mode" => (c.width, c.height, c.rate) = crate::display_config::parse_mode_id(value)?,
+                    "position" => {
+                        let (x, y) = value.trim_matches(['[', ']']).split_once(',')?;
+                        (c.x, c.y) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
+                    }
+                    "orientation" => {
+                        c.rotation = ["left", "right", "inverted"].into_iter().find(|r| *r == value).unwrap_or("normal")
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -245,63 +180,12 @@ pub(crate) fn config_dir() -> PathBuf {
         })
 }
 
-fn newer(a: &Path, b: &Path) -> bool {
-    let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    match (m(a), m(b)) {
-        (Some(a), Some(b)) => a > b,
-        (Some(_), None) => true,
-        _ => false,
-    }
-}
-
 /// Mutter's connector name for a kernel one (inverse of `mir_connector`).
 pub(crate) fn gnome_connector(name: &str) -> String {
     match name.strip_prefix("HDMI-A-") {
         Some(n) => format!("HDMI-{n}"),
         None => name.to_string(),
     }
-}
-
-/// Render GNOME's monitors.xml for one configuration, so a layout chosen in
-/// Settings while running Umoja also applies when logging into GNOME.
-pub(crate) fn render_monitors_xml(outputs: &[MonitorConfig]) -> String {
-    let mut x = String::from("<monitors version=\"2\">\n  <configuration>\n");
-    for o in outputs.iter().filter(|o| o.enabled) {
-        let rotation = match o.rotation {
-            "left" => "left",
-            "right" => "right",
-            "inverted" => "upside_down",
-            _ => "normal",
-        };
-        let _ = write!(
-            x,
-            "    <logicalmonitor>\n      <x>{}</x>\n      <y>{}</y>\n      <scale>{}</scale>\n{}",
-            o.x,
-            o.y,
-            o.scale,
-            if o.primary {
-                "      <primary>yes</primary>\n"
-            } else {
-                ""
-            }
-        );
-        if rotation != "normal" {
-            let _ = write!(
-                x,
-                "      <transform>\n        <rotation>{rotation}</rotation>\n        <flipped>no</flipped>\n      </transform>\n"
-            );
-        }
-        let _ = write!(
-            x,
-            "      <monitor>\n        <monitorspec>\n          <connector>{}</connector>\n          <vendor>unknown</vendor>\n          <product>unknown</product>\n          <serial>unknown</serial>\n        </monitorspec>\n        <mode>\n          <width>{}</width>\n          <height>{}</height>\n          <rate>{:.3}</rate>\n        </mode>\n      </monitor>\n    </logicalmonitor>\n",
-            gnome_connector(&o.connector),
-            o.width,
-            o.height,
-            o.rate
-        );
-    }
-    x.push_str("  </configuration>\n</monitors>\n");
-    x
 }
 
 /// Mir's port name for a kernel connector (`/sys/class/drm/cardN-<name>`):
@@ -352,36 +236,24 @@ fn seed_layout(panels: &[umoja_common::hidpi::Panel]) -> Option<String> {
     Some(y)
 }
 
-/// Import GNOME's monitor layout if it changed since the last import, or
-/// seed HiDPI defaults when there is no layout at all.
-pub fn import_gnome_monitors(display_file_name: &str) {
+/// Import GNOME's monitor layout if it `changed` since Umoja's own was
+/// written, or seed HiDPI defaults when there is no layout at all.
+pub fn import_gnome_monitors(display_file_name: &str, changed: bool) {
+    if changed && crate::gnome_monitors::import(display_file_name, crate::lid::closed()) {
+        // The connectors in the file are today's.
+        crate::display_config::forget_monitors(display_file_name);
+        return;
+    }
     let dir = config_dir();
-    let gnome = dir.join("monitors.xml");
     let mir = dir.join(display_file_name);
-    if !gnome.exists() && !mir.exists() {
-        if let Some(yaml) = default_hidpi_layout() {
-            let _ = std::fs::create_dir_all(&dir);
-            if std::fs::write(&mir, yaml).is_ok() {
-                tracing::info!("seeded HiDPI display scales");
-            }
-        }
+    if mir.exists() {
         return;
     }
-    if !newer(&gnome, &mir) {
-        return;
-    }
-    let Ok(xml) = std::fs::read_to_string(&gnome) else {
-        return;
-    };
-    match parse_monitors_xml(&xml) {
-        Some(layouts) if !layouts.is_empty() => {
-            if let Err(e) = std::fs::write(&mir, render_display_yaml(&layouts)) {
-                tracing::warn!(error = %e, "could not write display config");
-            } else {
-                tracing::info!(layouts = layouts.len(), path = %mir.display(), "imported GNOME monitor layout");
-            }
+    if let Some(yaml) = default_hidpi_layout() {
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::write(&mir, yaml).is_ok() {
+            tracing::info!("seeded HiDPI display scales");
         }
-        _ => tracing::warn!("could not parse monitors.xml"),
     }
 }
 
@@ -418,68 +290,25 @@ mod tests {
 
     use super::*;
 
-    const XML: &str = r#"<monitors version="2">
-  <configuration>
-    <logicalmonitor>
-      <x>0</x><y>0</y><scale>1.5</scale><primary>yes</primary>
-      <monitor>
-        <monitorspec><connector>eDP-1</connector><vendor>BOE</vendor><product>x</product><serial>1</serial></monitorspec>
-        <mode><width>2880</width><height>1800</height><rate>120.000</rate></mode>
-      </monitor>
-    </logicalmonitor>
-    <logicalmonitor>
-      <x>1920</x><y>0</y><scale>1</scale>
-      <transform><rotation>left</rotation><flipped>no</flipped></transform>
-      <monitor>
-        <monitorspec><connector>HDMI-1</connector><vendor>DEL</vendor><product>y</product><serial>2</serial></monitorspec>
-        <mode><width>3840</width><height>2160</height><rate>60.000</rate></mode>
-      </monitor>
-    </logicalmonitor>
-    <disabled><monitorspec><connector>DP-2</connector><vendor>a</vendor><product>b</product><serial>c</serial></monitorspec></disabled>
-  </configuration>
-</monitors>"#;
-
     #[test]
-    fn stored_primary_matches_the_connected_set() {
-        let xml = r#"<monitors version="2">
-  <configuration>
-    <logicalmonitor><x>0</x><y>0</y><scale>1</scale><primary>yes</primary>
-      <monitor><monitorspec><connector>eDP-1</connector><vendor>a</vendor><product>b</product><serial>c</serial></monitorspec>
-        <mode><width>1920</width><height>1200</height><rate>60</rate></mode></monitor></logicalmonitor>
-  </configuration>
-  <configuration>
-    <logicalmonitor><x>0</x><y>0</y><scale>1</scale>
-      <monitor><monitorspec><connector>eDP-1</connector><vendor>a</vendor><product>b</product><serial>c</serial></monitorspec>
-        <mode><width>1920</width><height>1200</height><rate>60</rate></mode></monitor></logicalmonitor>
-    <logicalmonitor><x>1920</x><y>0</y><scale>1</scale><primary>yes</primary>
-      <monitor><monitorspec><connector>HDMI-1</connector><vendor>a</vendor><product>b</product><serial>c</serial></monitorspec>
-        <mode><width>2560</width><height>1440</height><rate>60</rate></mode></monitor></logicalmonitor>
-  </configuration>
-</monitors>"#;
-        let layouts = parse_monitors_xml(xml).unwrap();
-        let both = ["HDMI-A-1".to_string(), "eDP-1".to_string()];
-        assert_eq!(primary_in_layouts(&layouts, &both).as_deref(), Some("HDMI-A-1"));
-        let laptop = ["eDP-1".to_string()];
-        assert_eq!(primary_in_layouts(&layouts, &laptop).as_deref(), Some("eDP-1"));
-        let other = ["DP-2".to_string()];
-        assert_eq!(primary_in_layouts(&layouts, &other), None);
-    }
-
-    #[test]
-    fn parses_gnome_layout() {
-        let layouts = parse_monitors_xml(XML).unwrap();
-        assert_eq!(layouts.len(), 1);
-        let l = &layouts[0];
-        assert_eq!(l[0].connector, "eDP-1");
-        assert_eq!(l[0].scale, 1.5);
-        assert!(l[0].primary);
-        assert_eq!(l[1].connector, "HDMI-A-1");
-        assert_eq!(l[1].rotation, "left");
-        assert!(!l[2].enabled);
-        let yaml = render_display_yaml(&layouts);
-        assert!(yaml.contains("  default:"));
-        assert!(yaml.contains("mode: 3840x2160@60.0"));
-        assert!(yaml.contains("DP-2:\n        state: disabled"));
+    fn reads_back_its_own_layout() {
+        let layout = vec![
+            MonitorConfig {
+                connector: "eDP-1".into(),
+                x: 1440,
+                y: 100,
+                scale: 1.5,
+                width: 2880,
+                height: 1800,
+                rate: 120.0,
+                rotation: "left",
+                primary: false,
+                enabled: true,
+            },
+            MonitorConfig { connector: "HDMI-A-1".into(), scale: 1.0, rotation: "normal", ..Default::default() },
+        ];
+        assert_eq!(parse_display_yaml(&render_display_yaml(std::slice::from_ref(&layout))).unwrap(), layout);
+        assert_eq!(parse_display_yaml("layouts:\n"), None);
     }
 
     #[test]
