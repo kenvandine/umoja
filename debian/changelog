@@ -1,3 +1,18 @@
+umoja-desktop (2026.53.1) stonking; urgency=medium
+
+  * Multi-monitor and docking are much sturdier: GNOME's saved monitor
+    layouts are kept, refresh rates are listed and kept (also with the
+    lid closed), Settings > Displays shows a number on each screen while
+    you identify them, and the compositor survives docks and monitors
+    changing mid-frame, waking from sleep and apps appearing while every
+    monitor is off. X11 games go fullscreen every time on the right
+    monitor, windows restack correctly when a fullscreen window drops
+    out, file choosers use the GTK dialog, and the panel, dock and
+    overlay restart on their own if only they lose the compositor. Needs
+    Mir 2.28.0-4umoja38.
+
+ -- Umoja Maintainers <dev@umoja.internal>  Tue, 29 Dec 2026 21:35:04 +0000
+
 umoja-desktop (2026.49.1) stonking; urgency=medium
 
   * A background agent (Hermes in an LXD sandbox) can take on tasks from
