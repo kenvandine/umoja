@@ -824,6 +824,22 @@ public:
             if (!fullscreen_lifted.count(w)) changed.push_back(w);
         fullscreen_lifted = want;
         for (auto const& w : changed) apply_layer(w);
+        // A window that stops being lifted drops back to the application
+        // layer *above* whatever was raised meanwhile: the window that took
+        // the top (Alt+Tab, dock click) was raised while the fullscreen
+        // window sat in the layer above, so within the application layer the
+        // fullscreen window is now the newest and would still cover it. Put
+        // everything that was stacked over it back on top, in order.
+        for (auto const& u : changed) {
+            if (want.count(u) || !all_windows.count(u)) continue;
+            auto const pos = std::find(stacking.begin(), stacking.end(), u);
+            if (pos == stacking.end()) continue;
+            std::vector<Window> over(std::next(pos), stacking.end());
+            guarded("fullscreen restack", [&] {
+                for (auto const& o : over)
+                    if (all_windows.count(o) && !fullscreen_lifted.count(o)) tools.raise_tree(o);
+            });
+        }
     }
 
     // A fullscreen window covers this monitor (no hot corner there).
